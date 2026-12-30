@@ -168,12 +168,12 @@ function renderLibrary() {
   }));
   $('#count').textContent = `${groups.length} discos · ${songs.length} canciones`;
 }
-async function loadCatalog() {
+async function loadCatalog(refresh = false) {
   if ($('#refresh').disabled) return;
   $('#refresh').disabled = true;
   notice('Cargando tu música…');
   try {
-    const response = await fetch('/api/songs', { signal: AbortSignal.timeout(15000), cache: 'no-store' });
+    const response = await fetch(refresh ? '/api/songs?refresh=1' : '/api/songs', { signal: AbortSignal.timeout(15000), cache: 'no-store' });
     if (!response.ok) throw new Error('API no disponible');
     const data = await response.json();
     const ids = new Set();
@@ -189,9 +189,9 @@ async function loadCatalog() {
     songs = data;
     renderLibrary();
     choose(songs.find(song => song.id === current?.id) || current || songs[0], false);
-    notice(songs.length ? '' : 'Tu biblioteca está vacía. Añade canciones a mp3/.', songs.length ? null : loadCatalog);
-  } catch { notice('No se pudo cargar la biblioteca. Comprueba la conexión.', loadCatalog); }
+    notice(songs.length ? '' : 'Tu biblioteca está vacía. Añade canciones a mp3/.', songs.length ? null : () => loadCatalog());
+  } catch { notice('No se pudo cargar la biblioteca. Comprueba la conexión.', () => loadCatalog()); }
   finally { $('#refresh').disabled = false; }
 }
-$('#refresh').onclick = loadCatalog;
+$('#refresh').onclick = () => loadCatalog(true);
 loadCatalog();

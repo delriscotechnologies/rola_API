@@ -13,6 +13,8 @@ if __name__ == '__main__':
     base = Path(__file__).resolve().parents[1]
     state = base / '.rola'
     state.mkdir(exist_ok=True)
+    if os.name != 'nt':
+        os.chmod(state, 0o700)
     ready = state / 'ready'
     active = state / 'session'
     stop = state / 'stop'
@@ -120,8 +122,10 @@ if __name__ == '__main__':
     sys.exit()
 
 import hashlib
+import hmac
 import logging
 import stat as file_stat
+import time
 from contextlib import asynccontextmanager
 from threading import Lock
 
@@ -140,6 +144,9 @@ file_headers = {
 }
 root = Path(os.getenv("ROLA_MUSIC_DIR") or Path(__file__).resolve().parents[1] / "mp3").expanduser().resolve()
 library = {}
+catalog = []
+scanned_at = 0.0
+auth_token = os.getenv("ROLA_TOKEN", "").strip()
 lock = Lock()
 
 
@@ -188,7 +195,7 @@ def fingerprint(info):
 
 
 def open_local(path, root, expected=None):
-    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
     file = os.fdopen(os.open(path, flags), "rb")
     try:
         info = os.fstat(file.fileno())
@@ -248,8 +255,12 @@ def files():
             if candidate.suffix.lower() == ".mp3" and not candidate.is_symlink():
                 yield candidate
 
-def scan():
+def scan(force: bool = False):
+    global catalog, scanned_at
     with lock:
+        now = time.monotonic()
+        if scanned_at and (not force or now - scanned_at < 5.0):
+            return list(catalog)
         if not root.is_dir() or root.resolve() != root:
             raise HTTPException(503, "La carpeta de música no está disponible.")
         current = {}
@@ -285,10 +296,12 @@ def scan():
                 log.warning("MP3 omitido: %r (%s: %r)", candidate.name, type(exc).__name__, str(exc))
         library.clear()
         library.update(current)
-        return sorted(
+        catalog = sorted(
             (entry[2] for entry in current.values()),
             key=lambda song: (song.artist.casefold(), song.title.casefold(), song.id),
         )
+        scanned_at = time.monotonic()
+        return list(catalog)
 
 def locate(song_id):
     with lock:
@@ -300,7 +313,7 @@ def locate(song_id):
 
 @asynccontextmanager
 async def lifespan(app):
-    await run_in_threadpool(scan)
+    await run_in_threadpool(scan, True)
     yield
 
 app = FastAPI(
@@ -313,6 +326,24 @@ app.add_middleware(
     TrustedHostMiddleware, www_redirect=False,
     allowed_hosts=[host.strip() for host in os.getenv("ROLA_HOSTS", "localhost,127.0.0.1,[::1]").split(",")],
 )
+
+@app.middleware("http")
+async def require_token(request: Request, call_next):
+    if not auth_token:
+        return await call_next(request)
+    if request.method == "GET" and request.scope["path"] == "/":
+        given = request.query_params.get("token", "")
+        if given and hmac.compare_digest(given, auth_token):
+            response = Response(status_code=303, headers={"Location": "/", **file_headers})
+            response.set_cookie("rola_token", auth_token, httponly=True, samesite="strict", path="/")
+            return response
+    header = request.headers.get("authorization", "")
+    bearer = header[7:].strip() if header.lower().startswith("bearer ") else ""
+    cookie = request.cookies.get("rola_token", "")
+    if (bearer and hmac.compare_digest(bearer, auth_token)) or (cookie and hmac.compare_digest(cookie, auth_token)):
+        return await call_next(request)
+    return Response("No autorizado.", status_code=401, media_type="text/plain",
+                    headers={"WWW-Authenticate": "Bearer", **file_headers})
 
 web = Path(__file__).resolve().parent.parent / "web"
 headers = {
@@ -335,7 +366,9 @@ def website(request: Request):
 for url in assets:
     app.add_api_route(url, website, methods=["GET"], include_in_schema=False)
 
-app.add_api_route("/api/songs", scan, response_model=list[Song], summary="Listar canciones")
+@app.get("/api/songs", response_model=list[Song], summary="Listar canciones")
+def songs(refresh: bool = False):
+    return scan(force=refresh)
 
 @app.head("/api/songs/{song_id}/audio", include_in_schema=False)
 @app.get("/api/songs/{song_id}/audio", response_class=FileResponse, summary="Escuchar una canción")
@@ -354,4 +387,4 @@ def cover(song_id: str):
     if picture is None:
         raise HTTPException(404, "Esta canción no tiene una portada compatible.")
     data, mime = picture
-    return Response(data, media_type=mime, headers=file_headers)
+    return Response(data, media_type=mime, headers={**file_headers, "Cache-Control": "private, max-age=3600"})

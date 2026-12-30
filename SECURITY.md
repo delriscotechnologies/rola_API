@@ -12,7 +12,7 @@ Include the affected version, operating system, reproduction steps, and impact.
 
 ## Intended scope
 
-rola serves music read-only on a trusted network. It has no authentication or built-in HTTPS. Anyone who can reach the server can request its catalog, covers, and audio.
+rola serves music read-only on a trusted network. It has no built-in HTTPS, and authentication is off by default; set `ROLA_TOKEN` to require a bearer token or session cookie from `/?token=...`. Anyone who can reach an unprotected server can request its catalog, covers, and audio.
 
 For private cloud access, use a VPN or an HTTPS reverse proxy with authentication. Restrict direct access to port 8000.
 

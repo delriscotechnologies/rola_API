@@ -79,8 +79,9 @@ Optional settings, applied before starting:
 | --- | --- |
 | `$env:ROLA_MUSIC_DIR = 'D:\Music'` | Use another music folder |
 | `$env:ROLA_HOSTS = 'music.example.com'` | Allow a custom hostname; DNS is configured separately |
+| `$env:ROLA_TOKEN = 'change-me'` | Require a token via `/?token=...` or `Authorization: Bearer` |
 
-MP3 only; M4A and external iTunes artwork are not read. Files in `mp3/` are ignored by Git. There is no login or built-in HTTPS: anyone who can reach the server can listen.
+MP3 only; M4A and external iTunes artwork are not read. Files in `mp3/` are ignored by Git. There is no built-in HTTPS; set `ROLA_TOKEN` to require a token on shared networks.
 
 See [SECURITY.md](SECURITY.md) for security notes.
 
