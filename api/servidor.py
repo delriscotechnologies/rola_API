@@ -13,7 +13,19 @@ if __name__ == '__main__':
     base = Path(__file__).resolve().parents[1]
     state = base / '.rola'
     state.mkdir(exist_ok=True)
-    if os.name != 'nt':
+    if os.name == 'nt':
+        try:
+            who = subprocess.check_output(['whoami', '/user', '/fo', 'csv', '/nh'], text=True, stderr=subprocess.DEVNULL).strip()
+            sid = who.rsplit(',', 1)[-1].strip().strip('"')
+            if sid.startswith('S-1-'):
+                subprocess.run(
+                    ['icacls', str(state), '/inheritance:r', '/grant:r',
+                     '*S-1-5-18:(OI)(CI)F', '*S-1-5-32-544:(OI)(CI)F', f'*{sid}:(OI)(CI)F'],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                )
+        except OSError:
+            pass
+    else:
         os.chmod(state, 0o700)
     ready = state / 'ready'
     active = state / 'session'
@@ -148,6 +160,11 @@ catalog = []
 scanned_at = 0.0
 auth_token = os.getenv("ROLA_TOKEN", "").strip()
 lock = Lock()
+auth_lock = Lock()
+auth_failures: dict[str, list[float]] = {}
+MAX_AUTH_FAILURES = 5
+AUTH_WINDOW = 60.0
+MAX_TRACKED_IPS = 1024
 
 
 class Song(BaseModel):
@@ -327,21 +344,73 @@ app.add_middleware(
     allowed_hosts=[host.strip() for host in os.getenv("ROLA_HOSTS", "localhost,127.0.0.1,[::1]").split(",")],
 )
 
+def _is_secure_request(request: Request) -> bool:
+    proto = request.headers.get("x-forwarded-proto", "").split(",")[0].strip().lower()
+    return request.url.scheme == "https" or proto == "https"
+
+
+def _auth_rate_limited(client_ip: str, now: float) -> bool:
+    with auth_lock:
+        recent = [t for t in auth_failures.get(client_ip, []) if now - t < AUTH_WINDOW]
+        if recent:
+            auth_failures[client_ip] = recent
+        else:
+            auth_failures.pop(client_ip, None)
+        return len(recent) >= MAX_AUTH_FAILURES
+
+
+def _record_auth_failure(client_ip: str, now: float) -> None:
+    with auth_lock:
+        if client_ip not in auth_failures and len(auth_failures) >= MAX_TRACKED_IPS:
+            stale = [ip for ip, stamps in auth_failures.items() if not any(now - t < AUTH_WINDOW for t in stamps)]
+            for ip in stale:
+                auth_failures.pop(ip, None)
+            if len(auth_failures) >= MAX_TRACKED_IPS:
+                auth_failures.pop(next(iter(auth_failures)))
+        recent = [t for t in auth_failures.get(client_ip, []) if now - t < AUTH_WINDOW]
+        recent.append(now)
+        auth_failures[client_ip] = recent
+
+
+def _clear_auth_failures(client_ip: str) -> None:
+    with auth_lock:
+        auth_failures.pop(client_ip, None)
+
+
 @app.middleware("http")
 async def require_token(request: Request, call_next):
     if not auth_token:
         return await call_next(request)
+    client_ip = request.client.host if request.client else "unknown"
+    now = time.monotonic()
+    if _auth_rate_limited(client_ip, now):
+        return Response("Demasiados intentos. Espera un minuto.", status_code=429, media_type="text/plain",
+                        headers={"Retry-After": str(int(AUTH_WINDOW)), **file_headers})
+    secure_cookie = _is_secure_request(request)
+    header = request.headers.get("authorization", "")
+    bearer = header[7:].strip() if header.lower().startswith("bearer ") else ""
+    if request.method == "POST" and request.scope["path"] == "/api/auth":
+        given = bearer or request.headers.get("x-rola-token", "").strip()
+        if given and hmac.compare_digest(given, auth_token):
+            _clear_auth_failures(client_ip)
+            response = Response(status_code=204, headers=file_headers)
+            response.set_cookie("rola_token", auth_token, httponly=True, secure=secure_cookie, samesite="strict", path="/")
+            return response
+        _record_auth_failure(client_ip, now)
+        return Response("No autorizado.", status_code=401, media_type="text/plain",
+                        headers={"WWW-Authenticate": "Bearer", **file_headers})
     if request.method == "GET" and request.scope["path"] == "/":
         given = request.query_params.get("token", "")
         if given and hmac.compare_digest(given, auth_token):
+            _clear_auth_failures(client_ip)
             response = Response(status_code=303, headers={"Location": "/", **file_headers})
-            response.set_cookie("rola_token", auth_token, httponly=True, samesite="strict", path="/")
+            response.set_cookie("rola_token", auth_token, httponly=True, secure=secure_cookie, samesite="strict", path="/")
             return response
-    header = request.headers.get("authorization", "")
-    bearer = header[7:].strip() if header.lower().startswith("bearer ") else ""
     cookie = request.cookies.get("rola_token", "")
     if (bearer and hmac.compare_digest(bearer, auth_token)) or (cookie and hmac.compare_digest(cookie, auth_token)):
+        _clear_auth_failures(client_ip)
         return await call_next(request)
+    _record_auth_failure(client_ip, now)
     return Response("No autorizado.", status_code=401, media_type="text/plain",
                     headers={"WWW-Authenticate": "Bearer", **file_headers})
 

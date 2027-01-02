@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install dependencies and verify API
+        shell: bash
+        run: |
+          python -m pip install fastapi==0.141.1 uvicorn==0.53.0 mutagen==1.48.1 starlette==1.7.0 httpx
+          python - << 'PY'
+          import importlib, os, tempfile
+          from fastapi.testclient import TestClient
+
+          tok = "tok_" + "r" * 24
+          with tempfile.TemporaryDirectory() as d:
+              os.environ["ROLA_MUSIC_DIR"] = d
+              os.environ["ROLA_TOKEN"] = tok
+              import api.servidor as srv
+              importlib.reload(srv)
+              with TestClient(srv.app, base_url="http://localhost") as client:
+                  assert client.get("/api/songs").status_code == 401
+                  assert client.get("/api/songs", headers={"Authorization": f"Bearer {tok}"}).status_code == 200
+                  auth = client.post("/api/auth", headers={"X-Rola-Token": tok})
+                  assert auth.status_code == 204 and "rola_token" in auth.cookies
+                  assert client.get("/api/songs").status_code == 200
+              with TestClient(srv.app, base_url="http://localhost") as anon:
+                  for _ in range(5):
+                      assert anon.get("/api/songs").status_code == 401
+                  limited = anon.get("/api/songs")
+                  assert limited.status_code == 429 and limited.headers.get("Retry-After") == "60"
+          PY
